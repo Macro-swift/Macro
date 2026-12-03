@@ -31,18 +31,51 @@ public extension QueryStringModule {
    * Consider using `querystring.parse` instead.
    *
    * For example: `hello%20world` => `hello world`
+   *
+   * Like in Node this never fails, the input usually comes off the network:
+   * a `%` that is not followed by two hex digits is kept as it is, and bytes
+   * which are not valid UTF-8 decode to U+FFFD.
+   *
+   * It does NOT turn a `+` into a space, `querystring.parse` does that for
+   * form encoded strings.
    */
   @inlinable
   static func unescape<S: StringProtocol>(_ string: S) -> String {
-    guard !string.isEmpty else { return "" }
-    guard let s = string.removingPercentEncoding else {
-      assertionFailure("could not % unescape \(string)")
-      process.emitWarning("could not % unescape a string")
-      return ""
+    guard string.utf8.contains(UInt8(ascii: "%")) else { return String(string) }
+
+    @inline(__always) func hexValue(_ c: UInt8) -> UInt8? {
+      switch c {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"):
+          return c - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"):
+          return c - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"):
+          return c - UInt8(ascii: "A") + 10
+        default:
+          return nil
+      }
     }
-    return s
+
+    var bytes = [ UInt8 ](); bytes.reserveCapacity(string.utf8.count)
+    var iterator = string.utf8.makeIterator()
+    while let c = iterator.next() {
+      guard c == UInt8(ascii: "%") else { bytes.append(c); continue }
+
+      // Peek at the two digits w/o consuming them, they may be anything.
+      var la = iterator
+      if let c1 = la.next(),    let c2 = la.next(),
+         let hi = hexValue(c1), let lo = hexValue(c2)
+      {
+        bytes.append(hi << 4 | lo)
+        iterator = la
+      }
+      else {
+        bytes.append(c)
+      }
+    }
+    return String(decoding: bytes, as: UTF8.self)
   }
-  
+
   /**
    * Does URL percent encoding on the given string.
    *
@@ -51,9 +84,8 @@ public extension QueryStringModule {
    * For example: `hello world` => `hello%20world`
    */
   @inlinable
-  static func escape<S: StringProtocol>(_ string: S,
-                                        allowedCharacters: CharacterSet)
-              -> String
+  static func escape<S>(_ string: S, allowedCharacters: CharacterSet) -> String
+    where S: StringProtocol
   {
     guard !string.isEmpty else { return "" }
     guard let s = string
@@ -64,27 +96,38 @@ public extension QueryStringModule {
     }
     return s
   }
+  
   /**
-   * Does URL percent encoding on the given string.
+   * The characters `escape` leaves alone.
+   *
+   * Notably NOT `.urlQueryAllowed` (keeps `&`, `=` and `+`).
+   */
+  static let _unescapedCharacters = CharacterSet(charactersIn:
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+
+  /**
+   * Does URL percent encoding on the given string, such that it can be used
+   * as a key or value in a query string.
    *
    * Consider using `querystring.stringify` instead.
    *
-   * For example: `hello world` => `hello%20world`
+   * For example: `hello world` => `hello%20world`, `a&b` => `a%26b`
    */
   @inlinable
   static func escape(_ string: String) -> String {
-    return escape(string, allowedCharacters: .urlQueryAllowed)
+    return escape(string, allowedCharacters: _unescapedCharacters)
   }
   /**
-   * Does URL percent encoding on the given string.
+   * Does URL percent encoding on the given string, such that it can be used
+   * as a key or value in a query string.
    *
    * Consider using `querystring.stringify` instead.
    *
-   * For example: `hello world` => `hello%20world`
+   * For example: `hello world` => `hello%20world`, `a&b` => `a%26b`
    */
   @inlinable
   static func escape<S: StringProtocol>(_ string: S) -> String {
-    return escape(string, allowedCharacters: .urlQueryAllowed)
+    return escape(string, allowedCharacters: _unescapedCharacters)
   }
 #endif // canImport(Foundation)
 
@@ -125,6 +168,7 @@ public extension QueryStringModule {
     
     func appendPair(_ key: String, _ value: String) {
       // TODO: Accessing `encodedURIComponent` in here breaks Swift 5.0
+      if !ms.isEmpty { ms.append(separator) }
       ms.append(key)
       if !value.isEmpty {
         ms.append(pairSeparator)
@@ -134,8 +178,6 @@ public extension QueryStringModule {
     
     for ( key, value ) in object {
       // TODO: improve
-      
-      if !ms.isEmpty { ms.append(separator) }
       
       let encodedKey = encodeURIComponent(key)
       
@@ -237,10 +279,18 @@ public extension QueryStringModule {
    * unescaping the components first.
    *
    * Example:
+   * ```swift
+   * let values = querystring.parse("a=5&b=10")
+   * assert(values["a"] as? String == "5")
+   * assert(values["b"] as? String == "10")
+   * ```
    *
-   *     let values = querystring.parse("a=5&b=10")
-   *     assert(values["a"] as? String == "5")
-   *     assert(values["b"] as? String == "10")
+   * `+` is a space (HTML form send that), both keys and values are unescaped,
+   * a key which occurs more than once yields an array:
+   * ```swift
+   * let values = querystring.parse("tag=a+b&tag=c")
+   * assert(values["tag"] as? [ String ] == [ "a b", "c" ])
+   * ```
    *
    * This supports a set of "Zope" style extras, which can be disabled by the
    * `zopeFormats` parameter. Checkout `parseZopeQueryParameter` for details.
@@ -255,6 +305,13 @@ public extension QueryStringModule {
               -> [ String : Any ]
   {
     guard !string.isEmpty else { return [:] }
+
+    func replacePlus(_ string: Substring) -> String {
+      guard string.utf8.contains(UInt8(ascii: "+")) else { 
+        return String(string) 
+      }
+      return String(string.map { $0 == "+" ? " " : $0 })
+    }      
     
     var qp = Dictionary<String, Any>()
     
@@ -268,18 +325,20 @@ public extension QueryStringModule {
       
       // check key and whether it contains Zope style formats
       
+      // The format is split off the raw key (`%3A` is part of the name).
       let keyPart = pairParts[0]
       let fmtIdx  = keyPart.firstIndex(of: ":")
       let key     : String
       let formats : String?
       
-      if zopeFormats && fmtIdx != nil  {
-        key     = String(keyPart[keyPart.startIndex..<fmtIdx!])
+      if zopeFormats, let fmtIdx {
+        key     = 
+          decodeURIComponent(replacePlus(keyPart[keyPart.startIndex..<fmtIdx]))
         formats =
-          String(keyPart[keyPart.index(after: fmtIdx!)..<keyPart.endIndex])
+          String(keyPart[keyPart.index(after: fmtIdx)..<keyPart.endIndex])
       }
       else {
-        key     = String(keyPart)
+        key     = decodeURIComponent(replacePlus(keyPart))
         formats = nil
       }
       
@@ -294,7 +353,7 @@ public extension QueryStringModule {
       
       // get value
       
-      let rawValue = decodeURIComponent(String(pairParts[1]))
+      let rawValue = decodeURIComponent(replacePlus(pairParts[1]))
       let value : Any
       
       if let formats = formats {
