@@ -15,7 +15,7 @@ jobs:
         image:
           - swift:6.0-focal
           - swift:6.2-jammy
-          - swift:6.3-noble
+          - swift:6.4-noble
     container: ${{ matrix.image }}
     steps:
       - name: Checkout Repository
